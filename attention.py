@@ -40,6 +40,7 @@ def _attn_fwd(
     Z,
     H,
     N_Q_CTX,  # query length (padded to BLOCK_M)
+    N_Q_VALID,  # true Q length (unpadded)
     N_KV_CTX,  # true KV length (unpadded)
     N_KV_CTX_PAD,  # padded KV length (multiple of BLOCK_N)
     HEAD_DIM: tl.constexpr,  #
@@ -115,7 +116,8 @@ def _attn_fwd(
     if BANDWIDTH:
         lo = tl.maximum(0, start_q + start_m * BLOCK_M - BANDWIDTH)
     else:
-        lo = start_q
+        # No sliding window: allow from key index 0 up to causal hi
+        lo = 0
 
     # latest allowed key index is just past the last causal key for this block
     hi = start_q + start_m * BLOCK_M + BLOCK_M
@@ -130,7 +132,7 @@ def _attn_fwd(
         z = l_i + sink_term
         acc = acc / z[:, None]
         m_i = m_i + tl.math.log(l_i)  # log(0) -> -inf when no keys
-        tl.store(M + off_hz * N_Q_CTX + offs_m, m_i)
+        tl.store(M + off_hz * N_Q_CTX + offs_m, m_i, mask=offs_m < N_Q_VALID)
         tl.store(O_block_ptr, acc.to(Out.type.element_ty))
         return
 
@@ -187,7 +189,7 @@ def _attn_fwd(
     acc = acc / z[:, None]
     m_i = m_i + tl.math.log(l_i)
 
-    tl.store(M + off_hz * N_Q_CTX + offs_m, m_i)
+    tl.store(M + off_hz * N_Q_CTX + offs_m, m_i, mask=offs_m < N_Q_VALID)
     tl.store(O_block_ptr, acc.to(Out.type.element_ty))
 
 
@@ -296,7 +298,7 @@ def _attn_bwd(
     offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = tl.arange(0, BLOCK_N)
 
-    M_rows = tl.load(M + off_hz * N_Q_CTX_PAD + offs_m).to(tl.float32)
+    M_rows = tl.load(M + off_hz * N_Q_CTX_PAD + offs_m, mask=offs_m < N_Q_VALID, other=0.0).to(tl.float32)
     # denom_log = logaddexp(M_rows, sink)
     max_ms = tl.maximum(M_rows, sink)
     denom_log = max_ms + tl.math.log(
@@ -313,7 +315,8 @@ def _attn_bwd(
     if BANDWIDTH:
         lo = tl.maximum(0, start_q + start_m * BLOCK_M - BANDWIDTH)
     else:
-        lo = start_q
+        # No sliding window: allow from key index 0 up to causal hi
+        lo = 0
     hi = start_q + start_m * BLOCK_M + BLOCK_M
     lo = tl.maximum(lo, 0)
     hi = tl.minimum(hi, N_KV_CTX_PAD)
@@ -339,6 +342,7 @@ def _attn_bwd(
     V_block_ptr = tl.advance(V_block_ptr, (lo, 0))
     Vt_block_ptr = tl.advance(Vt_block_ptr, (0, lo))
 
+    # Pass 1: accumulate full per-row sum_j p_ij * dp_ij across all tiles
     for start_n in range(lo, hi, BLOCK_N):
         start_n = tl.multiple_of(start_n, BLOCK_N)
 
@@ -349,7 +353,40 @@ def _attn_bwd(
             if BANDWIDTH
             else False
         )
-        pad = (start_n + offs_n)[None, :] >= N_KV_CTX  # ignore padded tail
+        pad = (start_n + offs_n)[None, :] >= N_KV_CTX
+        mask = future | pre | too_old | pad
+
+        k = tl.load(K_block_ptr)
+        vt = tl.load(Vt_block_ptr).to(tl.float32)
+
+        qk = tl.dot(q, k, allow_tf32=False) * sm_scale + tl.where(mask, -1.0e6, 0.0)
+        p = tl.math.exp(qk - denom_log[:, None])
+        dp = tl.dot(do, vt, allow_tf32=False)
+        row_sum_acc += tl.sum(p * dp, 1)
+
+        Vt_block_ptr = tl.advance(Vt_block_ptr, (0, BLOCK_N))
+        K_block_ptr = tl.advance(K_block_ptr, (0, BLOCK_N))
+
+    # Reset pointers back to aligned lo for pass 2
+    span = hi - lo
+    n_tiles = (span + BLOCK_N - 1) // BLOCK_N
+    reset_cols = n_tiles * BLOCK_N
+    K_block_ptr = tl.advance(K_block_ptr, (0, -reset_cols))
+    V_block_ptr = tl.advance(V_block_ptr, (-reset_cols, 0))
+    Vt_block_ptr = tl.advance(Vt_block_ptr, (0, -reset_cols))
+
+    # Pass 2: compute grads using full-row rowsum
+    for start_n in range(lo, hi, BLOCK_N):
+        start_n = tl.multiple_of(start_n, BLOCK_N)
+
+        future = (start_n + offs_n)[None, :] > (start_q + offs_m)[:, None]
+        pre = (start_n + offs_n)[None, :] < orig_lo
+        too_old = (
+            (start_n + offs_n[None, :]) < (start_q + offs_m[:, None] - BANDWIDTH + 1)
+            if BANDWIDTH
+            else False
+        )
+        pad = (start_n + offs_n)[None, :] >= N_KV_CTX
         mask = future | pre | too_old | pad
 
         k = tl.load(K_block_ptr)
@@ -358,26 +395,21 @@ def _attn_bwd(
 
         qk = tl.dot(q, k, allow_tf32=False) * sm_scale + tl.where(mask, -1.0e6, 0.0)
         p = tl.math.exp(qk - denom_log[:, None])
+        dp = tl.dot(do, vt, allow_tf32=False)
+        dS = p * (dp - row_sum_acc[:, None])
 
         # dV += p^T @ do
         dv_part = tl.dot(p.T, do, allow_tf32=False, out_dtype=tl.float32)
 
-        # dP = do @ v^T
-        dp = tl.dot(do, vt, allow_tf32=False)
-        rowsum = tl.sum(p * dp, 1)
-        row_sum_acc += rowsum
-        dS = p * (dp - rowsum[:, None])
-
         # dQ accumulation
-        # dq_acc = tl.dot(dS, k, dq_acc, allow_tf32=False) * sm_scale
-        dq_acc = tl.dot(dS, k.T, dq_acc, allow_tf32=False) * sm_scale
+        dq_acc = dq_acc + tl.dot(dS, k.T, allow_tf32=False) * sm_scale
 
         # dK += q^T @ dS
         dk_part = tl.dot(q.T, dS, allow_tf32=False, out_dtype=tl.float32) * sm_scale
 
         # Guard atomics to true KV range
-        kv_idx = start_n + offs_n  # [BLOCK_N]
-        valid_n = kv_idx < N_KV_CTX  # [BLOCK_N]
+        kv_idx = start_n + offs_n
+        valid_n = kv_idx < N_KV_CTX
 
         dv_part = tl.where(valid_n[:, None], dv_part, 0.0)
         dk_part = tl.where(valid_n[None, :], dk_part, 0.0)
@@ -508,6 +540,7 @@ class _attention(torch.autograd.Function):
             q.shape[0],  # Z (batch)
             q.shape[1],  # H (heads)
             N_Q_CTX=N_Q_CTX_PAD,
+            N_Q_VALID=n_ctx,  # true (unpadded) Q length for masking
             N_KV_CTX=n_kv_ctx,  # true (unpadded) KV length for masking
             N_KV_CTX_PAD=N_KV_CTX_PAD,  # padded KV length for safe loads
             HEAD_DIM=HEAD_DIM_K,
